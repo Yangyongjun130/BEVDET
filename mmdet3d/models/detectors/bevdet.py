@@ -10,6 +10,32 @@ from .centerpoint import CenterPoint
 from mmdet3d.models.utils.grid_mask import GridMask
 from mmdet.models.backbones.resnet import ResNet
 
+import torch.nn as nn
+from transformers import GPT2Config, GPT2Model
+#新增引入gpt特征模块
+class RealBEVGPT(nn.Module):
+    def __init__(self, in_channels=160, hidden_dim=768):
+        super(RealBEVGPT, self).__init__()
+        self.tokenizer = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_dim, kernel_size=8, stride=8),
+            nn.Flatten(2)
+        )
+        # 注意：这里的层数配置要和你训练时完全一致！
+        config = GPT2Config(n_embd=hidden_dim, n_layer=4, n_head=8, n_positions=1024, vocab_size=1)
+        self.gpt = GPT2Model(config)
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(hidden_dim, hidden_dim, kernel_size=8, stride=8),
+            nn.Conv2d(hidden_dim, in_channels, kernel_size=3, padding=1)
+        )
+
+    def forward(self, x):
+        token_embeds = self.tokenizer(x).permute(0, 2, 1)
+        gpt_out = self.gpt(inputs_embeds=token_embeds).last_hidden_state
+        B, Seq, C = gpt_out.shape
+        H = W = int(Seq**0.5)
+        feat_2d = gpt_out.permute(0, 2, 1).view(B, C, H, W)
+        out = self.decoder(feat_2d)
+        return out
 
 @DETECTORS.register_module()
 class BEVDet(CenterPoint):
@@ -324,7 +350,7 @@ class BEVDet4D(BEVDet):
 
         # add bev data augmentation
         bda_ = torch.zeros((n, 1, 4, 4), dtype=grid.dtype).to(grid)
-        bda_[:, :, :3, :3] = bda.unsqueeze(1)
+        bda_[:, :, :3, :3] = bda.unsqueeze(1)[:, :, :3, :3]
         bda_[:, :, 3, 3] = 1
         c02l0 = bda_.matmul(c02l0)
         if bda_adj is not None:
@@ -702,5 +728,48 @@ class BEVStereo4D(BEVDepth4D):
                                         sensor2keyegos[self.num_frame-2-adj_id]],
                                        bda)
         bev_feat = torch.cat(bev_feat_list, dim=1)
+        #gpt预测开关
+        USE_GPT_PREDICTION = True
+
+        if USE_GPT_PREDICTION:
+            # 1. 临时初始化 GPT
+            gpt_weights_path = "/home/yang/BEVDet/bevgpt_epoch_50.pth"
+
+            # 防止重复加载，只初始化一次
+            if not hasattr(self, 'my_gpt_brain'):
+                import os
+                if os.path.exists(gpt_weights_path):
+                    print(f"🧠 [GPT] 正在载入外挂大脑: {gpt_weights_path}")
+                    self.my_gpt_brain = RealBEVGPT(in_channels=160).cuda()
+                    self.my_gpt_brain.load_state_dict(torch.load(gpt_weights_path))
+                    self.my_gpt_brain.eval()
+                else:
+                    print("❌ [GPT] 找不到权重文件！")
+                    self.my_gpt_brain = None
+
+            # 2. 推理与融合
+            if self.my_gpt_brain is not None:
+                with torch.no_grad():
+                    # A. 保存一份原始特征（这是保命的！）
+                    feat_original = bev_feat.clone()
+
+                    # B. 让 GPT 预测
+                    feat_predicted = self.my_gpt_brain(bev_feat)
+
+                    # C. (可选) 简单的亮度校准，防止 GPT 预测太暗
+                    # 只要把均值拉到和原始一样就行，不做过分放大
+                    scale = feat_original.mean() / (feat_predicted.mean() + 1e-6)
+                    scale = torch.clamp(scale, 0.5, 2.0)  # 限制在 0.5~2 倍之间
+                    feat_predicted = feat_predicted * scale
+
+                    # D. 残差融合 (Residual Fusion)
+                    # 0.5 原始特征 (保证车和人能被检测到) + 0.5 GPT (提供未来趋势)
+                    alpha = 0.5
+                    print(f"✨ [GPT] 执行融合: {alpha} * 原始 + {1 - alpha} * 预测 (Scale={scale:.2f})")
+
+                    bev_feat = alpha * feat_original + (1 - alpha) * feat_predicted
+
+        # =======================================================
+
         x = self.bev_encoder(bev_feat)
         return [x], depth_key_frame

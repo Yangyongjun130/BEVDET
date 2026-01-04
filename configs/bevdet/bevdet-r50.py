@@ -65,7 +65,7 @@ numC_Trans = 64
 model = dict(
     type='BEVDet',
     img_backbone=dict(
-        pretrained='torchvision://resnet50',
+        pretrained='ckpts/resnet50-0676ba61.pth',
         type='ResNet',
         depth=50,
         num_stages=4,
@@ -116,7 +116,7 @@ model = dict(
             pc_range=point_cloud_range[:2],
             post_center_range=[-61.2, -61.2, -10.0, 61.2, 61.2, 10.0],
             max_num=500,
-            score_threshold=0.1,
+            score_threshold=0.001,
             out_size_factor=8,
             voxel_size=voxel_size[:2],
             code_size=9),
@@ -144,7 +144,7 @@ model = dict(
             max_per_img=500,
             max_pool_nms=False,
             min_radius=[4, 12, 10, 1, 0.85, 0.175],
-            score_threshold=0.1,
+            score_threshold=0.001,
             out_size_factor=8,
             voxel_size=voxel_size[:2],
             pre_max_size=1000,
@@ -233,8 +233,8 @@ test_data_config = dict(
     ann_file=data_root + 'bevdetv3-nuscenes_infos_val.pkl')
 
 data = dict(
-    samples_per_gpu=8,
-    workers_per_gpu=4,
+    samples_per_gpu=1,
+    workers_per_gpu=2,
     train=dict(
         data_root=data_root,
         ann_file=data_root + 'bevdetv3-nuscenes_infos_train.pkl',
@@ -260,7 +260,7 @@ lr_config = dict(
     warmup_iters=200,
     warmup_ratio=0.001,
     step=[24,])
-runner = dict(type='EpochBasedRunner', max_epochs=24)
+runner = dict(type='EpochBasedRunner', max_epochs=4)
 
 custom_hooks = [
     dict(

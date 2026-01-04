@@ -236,7 +236,9 @@ def main():
 
     if not distributed:
         model = MMDataParallel(model, device_ids=cfg.gpu_ids)
-        outputs = single_gpu_test(model, data_loader, args.show, args.show_dir)
+        print(f"\n[DEBUG] 准备开始推理，图片将保存到: {args.show_dir}")
+        print(f"[DEBUG] 正在强制设置 show_score_thr=0.0，保证所有框都被画出来...")
+        outputs = single_gpu_test(model, data_loader, args.show, args.show_dir, show_score_thr=0.0)
     else:
         model = MMDistributedDataParallel(
             model.cuda(),

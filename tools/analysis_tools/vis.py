@@ -128,6 +128,14 @@ color_map = {0: (255, 255, 0), 1: (0, 255, 255)}
 
 def main():
     args = parse_args()
+    # ================= ➕ 新增代码 A：创建保存图片的文件夹 =================
+    save_img_dir = 'my_final_paper_images_v2'
+    import os
+    if not os.path.exists(save_img_dir):
+        os.makedirs(save_img_dir)
+    print(f"📂 图片将保存到: {save_img_dir}")
+    # ===================================================================
+
     # load predicted results
     res = json.load(open(args.res, 'r'))
     # load dataset information
@@ -295,6 +303,16 @@ def main():
         w_begin = int((1600 * 3 / scale_factor - canva_size) // 2)
         img[int(900 / scale_factor):int(900 / scale_factor) + canva_size,
             w_begin:w_begin + canva_size, :] = canvas
+
+        # ================= ➕ 新增代码 B：强制保存每一帧 =================
+        # 使用 cnt 作为序号，这样图片就是按时间顺序排列的 (frame_0000.jpg)
+        file_name = os.path.join(save_img_dir, f"frame_{cnt:04d}.jpg")
+        cv2.imwrite(file_name, img)
+
+        # 避免刷屏，每10张打印一次
+        if cnt % 10 == 0:
+            print(f"✅ 已保存: {file_name}")
+        # =============================================================
 
         if args.format == 'image':
             cv2.imwrite(os.path.join(vis_dir, '%s.jpg' % infos['token']), img)
