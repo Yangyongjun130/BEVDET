@@ -1,0 +1,11 @@
+{
+  "data": "my_bev_features",
+  "gpt_model": "bevgpt_epoch_50.pth",
+  "num_history": 3,
+  "batch_size": 4,
+  "epochs": 50,
+  "lr": 0.0005,
+  "use_uncertainty": true,
+  "total_params": 185025,
+  "trainable_params": 185025
+}

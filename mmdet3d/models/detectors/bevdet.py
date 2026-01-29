@@ -12,6 +12,17 @@ from mmdet.models.backbones.resnet import ResNet
 
 import torch.nn as nn
 from transformers import GPT2Config, GPT2Model
+# 导入自适应融合模块
+try:
+    from improved_bevgpt import AdaptiveFusionModule
+except ImportError:
+    # 如果直接导入失败，尝试添加项目根目录
+    import sys
+    import os
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+from improved_bevgpt import AdaptiveFusionModule
 #新增引入gpt特征模块
 class RealBEVGPT(nn.Module):
     def __init__(self, in_channels=160, hidden_dim=768):
@@ -605,6 +616,13 @@ class BEVStereo4D(BEVDepth4D):
         self.extra_ref_frames = 1
         self.temporal_frame = self.num_frame
         self.num_frame += self.extra_ref_frames
+        
+        # 初始化自适应融合模块
+        self.fusion_module = AdaptiveFusionModule(in_channels=160).cuda()
+        
+        # 可选：加载训练好的融合模块权重
+        # 如果提供了权重路径，会自动加载
+        self.fusion_module_weights_path = None  # 可以通过配置文件设置
 
     def extract_stereo_ref_feat(self, x):
         B, N, C, imH, imW = x.shape
@@ -730,6 +748,8 @@ class BEVStereo4D(BEVDepth4D):
         bev_feat = torch.cat(bev_feat_list, dim=1)
         #gpt预测开关
         USE_GPT_PREDICTION = True
+        # 融合策略选择: 'fixed' (固定权重) 或 'adaptive' (自适应融合)
+        FUSION_MODE = 'fixed'  # 先用固定权重测试，如果效果好再改用自适应
 
         if USE_GPT_PREDICTION:
             # 1. 临时初始化 GPT
@@ -756,18 +776,109 @@ class BEVStereo4D(BEVDepth4D):
                     # B. 让 GPT 预测
                     feat_predicted = self.my_gpt_brain(bev_feat)
 
-                    # C. (可选) 简单的亮度校准，防止 GPT 预测太暗
-                    # 只要把均值拉到和原始一样就行，不做过分放大
-                    scale = feat_original.mean() / (feat_predicted.mean() + 1e-6)
-                    scale = torch.clamp(scale, 0.5, 2.0)  # 限制在 0.5~2 倍之间
+                    # C. 特征校准和融合策略
+                    # 计算特征统计信息（用于调试）
+                    orig_mean = feat_original.mean().item()
+                    pred_mean = feat_predicted.mean().item()
+                    orig_std = feat_original.std().item()
+                    pred_std = feat_predicted.std().item()
+                    
+                    # D. 融合策略选择
+                    # 支持5种融合策略，可以通过修改 FUSION_MODE 切换
+                    FUSION_MODE = 'adaptive'  # 可选: 'fixed', 'normalized', 'residual', 'selective', 'adaptive'
+                    
+                    if FUSION_MODE == 'fixed':
+                        # ============ 策略A：固定权重融合 ============
+                        # 简单的亮度校准
+                        scale = orig_mean / (pred_mean + 1e-6)
+                        scale = max(0.5, min(2.0, scale))  # 限制在 0.5~2.0 之间
                     feat_predicted = feat_predicted * scale
 
-                    # D. 残差融合 (Residual Fusion)
-                    # 0.5 原始特征 (保证车和人能被检测到) + 0.5 GPT (提供未来趋势)
-                    alpha = 0.5
-                    print(f"✨ [GPT] 执行融合: {alpha} * 原始 + {1 - alpha} * 预测 (Scale={scale:.2f})")
-
+                        # 固定权重融合（推荐先尝试 0.95, 0.90, 0.85, 0.80）
+                        alpha = 0.9  # ⚠️ 修改这里测试不同权重
+                        bev_feat = alpha * feat_original + (1 - alpha) * feat_predicted
+                        print(f"✨ [GPT] 固定融合: α={alpha:.2f} "
+                              f"(原始μ={orig_mean:.3f}, 预测μ={pred_mean:.3f}, scale={scale:.2f})")
+                    
+                    elif FUSION_MODE == 'normalized':
+                        # ============ 策略B：特征标准化后融合 ============
+                        # 标准化预测特征的均值和标准差
+                        feat_predicted = (feat_predicted - pred_mean) / (pred_std + 1e-6)
+                        feat_predicted = feat_predicted * orig_std + orig_mean
+                        
+                        alpha = 0.85#目前最好0.85
                     bev_feat = alpha * feat_original + (1 - alpha) * feat_predicted
+                        print(f"✨ [GPT] 标准化融合: α={alpha:.2f} "
+                              f"(原始μ={orig_mean:.3f}±{orig_std:.3f}, "
+                              f"预测μ={pred_mean:.3f}±{pred_std:.3f})")
+                    
+                    elif FUSION_MODE == 'residual':
+                        # ============ 策略C：残差连接 ============
+                        residual = feat_predicted - feat_original
+                        residual_weight = 0.10  # ⚠️ 修改这里调整残差强度
+                        bev_feat = feat_original + residual * residual_weight
+                        print(f"✨ [GPT] 残差连接: weight={residual_weight:.2f} "
+                              f"(残差μ={residual.mean():.6f}, σ={residual.std():.6f})")
+                    
+                    elif FUSION_MODE == 'selective':
+                        # ============ 策略D：选择性融合（基于特征差异）============
+                        scale = orig_mean / (pred_mean + 1e-6)
+                        scale = max(0.5, min(2.0, scale))  # 限制在 0.5~2.0 之间
+                        feat_predicted = feat_predicted * scale
+                        
+                        # 计算特征差异作为置信度
+                        diff = torch.abs(feat_predicted - feat_original)
+                        confidence = 1.0 / (1.0 + diff.mean(dim=1, keepdim=True))
+                        
+                        # 置信度高 -> alpha低 -> 更信任预测
+                        min_alpha = 0.5
+                        alpha_map = min_alpha + (1.0 - min_alpha) * (1.0 - confidence)
+                        bev_feat = alpha_map * feat_original + (1 - alpha_map) * feat_predicted
+                        print(f"✨ [GPT] 选择性融合: α均值={alpha_map.mean():.3f}, "
+                              f"置信度={confidence.mean():.3f}")
+                    
+                    elif FUSION_MODE == 'adaptive':
+                        # ============ 策略E：自适应融合（需要训练）============
+                        # 加载训练好的融合模块权重（如果存在）
+                        fusion_weights_path = getattr(self, 'fusion_module_weights_path', None) or \
+                                            "/home/yang/BEVDet/experiments/adaptive_fusion/best_model.pth"
+                        
+                        if not hasattr(self, '_fusion_module_loaded'):
+                            import os
+                            if os.path.exists(fusion_weights_path):
+                                print(f"🔧 [Fusion] 正在加载训练好的融合模块: {fusion_weights_path}")
+                                checkpoint = torch.load(fusion_weights_path, map_location='cuda')
+                                if 'model_state_dict' in checkpoint:
+                                    self.fusion_module.load_state_dict(checkpoint['model_state_dict'])
+                                else:
+                                    self.fusion_module.load_state_dict(checkpoint)
+                                self.fusion_module.eval()
+                                print(f"✅ [Fusion] 融合模块加载成功")
+                            else:
+                                print(f"⚠️  [Fusion] 未找到融合模块权重: {fusion_weights_path}")
+                                print(f"⚠️  [Fusion] 将使用随机初始化的融合模块（不推荐）")
+                            self._fusion_module_loaded = True
+                        
+                        scale = orig_mean / (pred_mean + 1e-6)
+                        scale = max(0.5, min(2.0, scale))  # 限制在 0.5~2.0 之间
+                        feat_predicted = feat_predicted * scale
+                        
+                        B, C, H, W = feat_original.shape
+                        dummy_uncertainty = torch.zeros(
+                            B, 1, H, W,
+                            device=feat_original.device,
+                            dtype=feat_original.dtype
+                        )
+                        bev_feat, alpha_map = self.fusion_module(
+                            feat_original,
+                            feat_predicted,
+                            dummy_uncertainty
+                        )
+                        print(f"✨ [GPT] 自适应融合: α均值={alpha_map.mean():.3f}, "
+                              f"α范围=[{alpha_map.min():.3f}, {alpha_map.max():.3f}]")
+                    
+                    else:
+                        raise ValueError(f"未知的融合模式: {FUSION_MODE}")
 
         # =======================================================
 
